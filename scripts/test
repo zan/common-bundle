@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+    cat <<'USAGE'
+Usage: ./scripts/test [--php 8.1|8.2|8.4] [--symfony 6.4|7.4]
+                      [--dependencies lowest|latest] [--matrix] [-- PHPUNIT_ARGS...]
+Defaults: PHP 8.2, Symfony 7.4, latest dependencies.
+Requires Docker and Bash; no host PHP or Composer required.
+USAGE
+}
+
+php_version=8.2
+symfony_version=7.4
+dependencies=latest
+matrix=false
+explicit_combination=false
+while (($#)); do
+    case "$1" in
+        --php|--symfony|--dependencies)
+            if (($# < 2)) || [[ "$2" == --* ]]; then
+                usage >&2; exit 2
+            fi
+            case "$1" in
+                --php) php_version=$2 ;;
+                --symfony) symfony_version=$2 ;;
+                --dependencies) dependencies=$2 ;;
+            esac
+            explicit_combination=true
+            shift 2 ;;
+        --matrix) matrix=true; shift ;;
+        --help|-h) usage; exit 0 ;;
+        --) shift; break ;;
+        *) printf 'Unknown option: %s\n' "$1" >&2; usage >&2; exit 2 ;;
+    esac
+done
+
+case "$php_version" in 8.1|8.2|8.4) ;; *) usage >&2; exit 2 ;; esac
+case "$symfony_version" in 6.4|7.4) ;; *) usage >&2; exit 2 ;; esac
+case "$dependencies" in lowest|latest) ;; *) usage >&2; exit 2 ;; esac
+if $matrix && $explicit_combination; then
+    printf '%s\n' '--matrix cannot be combined with version or dependency options.' >&2
+    exit 2
+fi
+if [[ "$php_version:$symfony_version" == 8.1:7.4 ]] && ! $matrix; then
+    printf '%s\n' 'Symfony 7.4 requires PHP >=8.2.' >&2
+    exit 2
+fi
+
+project_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+if $matrix; then
+    status=0
+    for combination in '8.1 6.4 lowest' '8.1 6.4 latest' '8.2 7.4 lowest' '8.2 7.4 latest' '8.4 6.4 latest' '8.4 7.4 latest'; do
+        read -r matrix_php matrix_symfony matrix_dependencies <<< "$combination"
+        if ! "$project_dir/scripts/test" --php "$matrix_php" --symfony "$matrix_symfony" --dependencies "$matrix_dependencies" -- "$@"; then
+            status=1
+            printf 'FAILED: PHP %s / Symfony %s / %s\n' "$matrix_php" "$matrix_symfony" "$matrix_dependencies" >&2
+        fi
+    done
+    exit "$status"
+fi
+
+image="common-bundle-tests:php-$php_version"
+if [[ ${TEST_IMAGE_PREBUILT:-0} == 1 ]]; then
+    docker image inspect "$image" >/dev/null
+else
+    docker build --build-arg "PHP_VERSION=$php_version" --tag "$image" "$project_dir/docker/tests"
+fi
+
+cache_dir=${TEST_COMPOSER_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/common-bundle-tests/composer}
+mkdir -p -- "$cache_dir"
+cache_dir=$(cd -- "$cache_dir" && pwd)
+printf '\nTesting PHP %s / Symfony %s / %s dependencies\n' "$php_version" "$symfony_version" "$dependencies"
+docker run --rm --init --user "$(id -u):$(id -g)" \
+    --env HOME=/tmp --env COMPOSER_CACHE_DIR=/composer-cache \
+    --env "SYMFONY_REQUIRE=$symfony_version.*" \
+    --env "TEST_DEPENDENCIES=$dependencies" \
+    --mount "type=bind,source=$project_dir,target=/source,readonly" \
+    --mount "type=bind,source=$cache_dir,target=/composer-cache" \
+    "$image" "$@"

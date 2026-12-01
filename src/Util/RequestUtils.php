@@ -17,9 +17,9 @@ class RequestUtils
      */
     public static function getParameters(Request $request): array
     {
-        // Doesn't work in sf5
-        // Prefer QUERY_STRING since getQueryString() doesn't work in sf5
-        $queryString = $_SERVER['QUERY_STRING'] ?? $request->getQueryString() ?? '';
+        // getQueryString() normalizes parameters and discards repeated names.
+        // Read the raw query from this request, including for subrequests and CLI tests.
+        $queryString = $request->server->getString('QUERY_STRING');
 
         return static::getParametersFromQueryString($queryString);
     }
@@ -47,54 +47,23 @@ class RequestUtils
         //      becomes
         //      http://example.com?fields[]=one&fields[]=two&fields[]=three
 
-        // Find duplicate parameter names that need to be converted to name[] syntax
-        $toFix = static::getToFix($queryString);
-
-        // Loop through the query string and insert correct array syntax so parse_str can be used below
-        $buffer = [];
-        $chars = str_split($queryString);
-        $finStr = '';
-        $state = 'LOOKING_EQUALS';
-        foreach ($chars as $char) {
-            $currChar = $char;
-            if ('LOOKING_EQUALS' == $state) {
-                // Found an =, this means end of the parameter name
-                if ($currChar == '=') {
-                    $paramName = join('', $buffer);
-                    // Parameter is a duplicated one, append '[]'
-                    if (in_array($paramName, $toFix)) {
-                        $paramName .= '[]';
-                    }
-                    $finStr .= $paramName . '=';
-                    $buffer = [];
-                    $state = 'LOOKING_AMPERSAND';
-                    continue;
-                }
-                else {
-                    $buffer[] = $char;
-                }
-            }
-            if ('LOOKING_AMPERSAND' == $state) {
-                $buffer[] = $char;
-                if ($currChar == '&') {
-                    $state = 'LOOKING_EQUALS';
-                    $finStr .= join('', $buffer);
-                    $buffer = [];
-                    continue;
-                }
+        $toFix = array_fill_keys(static::getToFix($queryString), true);
+        $parameters = explode('&', $queryString);
+        foreach ($parameters as $index => $parameter) {
+            $parts = explode('=', $parameter, 2);
+            if (isset($parts[1], $toFix[$parts[0]])) {
+                $parameters[$index] = $parts[0] . '[]=' . $parts[1];
             }
         }
-        // Append anything left in the buffer
-        $finStr .= join('', $buffer);
 
         $fixedParams = [];
-        parse_str($finStr, $fixedParams);
+        parse_str(implode('&', $parameters), $fixedParams);
 
         return $fixedParams;
     }
 
     /**
-     * Looks through $queryString and extracts all parameter names
+     * Finds repeated parameter names that need PHP array syntax.
      *
      * @return array<string>
      */
@@ -103,36 +72,19 @@ class RequestUtils
         $seenNames = [];
         $toFix = [];
 
-        $buffer = [];
-        $chars = str_split($queryString);
-        $state = 'LOOKING_EQUALS';
-        foreach ($chars as $char) {
-            $currChar = $char;
-            if ('LOOKING_EQUALS' == $state) {
-                // Found an =, this means end of the parameter name
-                if ($currChar == '=') {
-                    $paramName = join('', $buffer);
+        foreach (explode('&', $queryString) as $parameter) {
+            $parts = explode('=', $parameter, 2);
+            $name = $parts[0];
 
-                    if (array_key_exists($paramName, $seenNames)) {
-                        $toFix[] = $paramName;
-                    }
+            // Let parse_str handle bare flags and explicit PHP bracket syntax.
+            if (!isset($parts[1]) || str_contains(urldecode($name), '[')) {
+                continue;
+            }
 
-                    $state = 'LOOKING_AMPERSAND';
-                    $seenNames[$paramName] = true;
-                    continue;
-                }
-                else {
-                    $buffer[] = $char;
-                }
+            if (isset($seenNames[$name])) {
+                $toFix[] = $name;
             }
-            if ('LOOKING_AMPERSAND' == $state) {
-                $buffer[] = $char;
-                if ($currChar == '&') {
-                    $state = 'LOOKING_EQUALS';
-                    $buffer = [];
-                    continue;
-                }
-            }
+            $seenNames[$name] = true;
         }
 
         return $toFix;
